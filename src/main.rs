@@ -1,11 +1,11 @@
 mod github;
 
-use chrono::NaiveDate;
+use chrono::{Days, NaiveDate};
 use clap::Parser;
 use github::METRICS;
 use glob::Pattern;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -82,6 +82,14 @@ impl Patterns {
 
 type Counts = [u64; METRICS.len()];
 
+/// A release that at least one of the users contributed to.
+struct ReleaseRow {
+    project: String,
+    repo: String,
+    release: github::Release,
+    users: BTreeSet<String>,
+}
+
 /// Counts per (project, repo, user).
 type Table = BTreeMap<(String, String, String), Counts>;
 
@@ -120,22 +128,54 @@ fn run(args: Args) -> Result<(), String> {
         .map(|p| Ok((p.name.as_str(), Patterns::new(&p.repos)?)))
         .collect::<Result<Vec<_>, String>>()?;
 
+    let keep =
+        |repo: &str| (include.0.is_empty() || include.matches(repo)) && !exclude.matches(repo);
     let mut table = Table::new();
+    let mut repos = BTreeSet::new();
     for user in &users {
         eprintln!("fetching {user}");
         for event in github::fetch(user, args.from, args.to)? {
-            if (!include.0.is_empty() && !include.matches(&event.repo))
-                || exclude.matches(&event.repo)
-            {
-                continue;
+            if keep(&event.repo) {
+                let project = project_of(&projects, &event.repo);
+                let key = (project, event.repo, user.clone());
+                table.entry(key).or_default()[event.metric] += event.count;
             }
-            let project = project_of(&projects, &event.repo);
-            let key = (project, event.repo, user.clone());
-            table.entry(key).or_default()[event.metric] += event.count;
         }
+        // Releases in the period can ship work from the year before --from.
+        let lookback = (args.from - Days::new(365), args.from - Days::new(1));
+        repos.extend(
+            github::contributed_repos(user, lookback.0, lookback.1)?
+                .into_iter()
+                .filter(|repo| keep(repo)),
+        );
     }
 
-    let report = render(&table, &users, args.from, args.to);
+    // Releases of every repo with activity in the period or the year before.
+    repos.extend(table.keys().map(|k| k.1.clone()));
+    let credited = parallel(&repos.iter().collect::<Vec<_>>(), 8, |repo| {
+        repo_releases(repo, args.from, args.to, &users)
+    });
+    let mut releases = Vec::new();
+    for (repo, found) in repos.iter().zip(credited) {
+        let project = project_of(&projects, repo);
+        for (release, users) in found {
+            for user in &users {
+                let key = (project.clone(), repo.clone(), user.clone());
+                table.entry(key).or_default()[github::RELEASES] += 1;
+            }
+            releases.push(ReleaseRow {
+                project: project.clone(),
+                repo: repo.clone(),
+                release,
+                users,
+            });
+        }
+    }
+    releases.sort_by(|a, b| {
+        (&a.project, &a.release.published).cmp(&(&b.project, &b.release.published))
+    });
+
+    let report = render(&table, &releases, &users, args.from, args.to);
     match &args.output {
         Some(path) => {
             std::fs::write(path, report).map_err(|e| format!("{}: {e}", path.display()))?
@@ -143,10 +183,81 @@ fn run(args: Args) -> Result<(), String> {
         None => print!("{report}"),
     }
     if let Some(path) = &args.json {
-        let json = serde_json::to_string_pretty(&to_json(&table)).map_err(|e| e.to_string())?;
+        let json =
+            serde_json::to_string_pretty(&to_json(&table, &releases)).map_err(|e| e.to_string())?;
         std::fs::write(path, json + "\n").map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(())
+}
+
+/// Runs `f` on every item with `workers` threads, keeping the item order.
+fn parallel<T: Sync, R: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<R>>> =
+        items.iter().map(|_| Default::default()).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    *results[i].lock().unwrap() = Some(f(item));
+                }
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|r| r.into_inner().unwrap().unwrap())
+        .collect()
+}
+
+/// Releases of `repo` in the period that one of `users` contributed to, with those users.
+/// Errors on one release or repo are warnings, so one bad tag does not stop the report.
+fn repo_releases(
+    repo: &str,
+    from: NaiveDate,
+    to: NaiveDate,
+    users: &[String],
+) -> Vec<(github::Release, BTreeSet<String>)> {
+    eprintln!("checking releases of {repo}");
+    let found = github::releases(repo, from, to).unwrap_or_else(|e| {
+        eprintln!("warning: {repo}: {e}");
+        Vec::new()
+    });
+    let mut credited_releases = Vec::new();
+    for release in found {
+        let credited: BTreeSet<String> = match github::contributors(repo, &release) {
+            Ok(Some(logins)) => users
+                .iter()
+                .filter(|u| logins.contains(&u.to_lowercase()))
+                .cloned()
+                .collect(),
+            Err(e) => {
+                eprintln!("warning: {e}");
+                continue;
+            }
+            // First release: anyone with a commit in it or a review merged before it.
+            Ok(None) => users
+                .iter()
+                .filter(|u| {
+                    github::has_commits(repo, &release.tag, u)
+                        .and_then(|found| {
+                            Ok(found || github::reviewed_before(repo, u, &release.published)?)
+                        })
+                        .unwrap_or_else(|e| {
+                            eprintln!("warning: {e}");
+                            false
+                        })
+                })
+                .cloned()
+                .collect(),
+        };
+        if !credited.is_empty() {
+            credited_releases.push((release, credited));
+        }
+    }
+    credited_releases
 }
 
 /// First project whose patterns match, else the repo owner.
@@ -160,8 +271,8 @@ fn project_of(projects: &[(&str, Patterns)], repo: &str) -> String {
         )
 }
 
-fn to_json(table: &Table) -> serde_json::Value {
-    table
+fn to_json(table: &Table, releases: &[ReleaseRow]) -> serde_json::Value {
+    let counts: Vec<_> = table
         .iter()
         .map(|((project, repo, user), counts)| {
             let mut row = serde_json::json!({ "project": project, "repo": repo, "user": user });
@@ -170,7 +281,21 @@ fn to_json(table: &Table) -> serde_json::Value {
             }
             row
         })
-        .collect()
+        .collect();
+    let releases: Vec<_> = releases
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "project": r.project,
+                "repo": r.repo,
+                "tag": r.release.tag,
+                "url": r.release.url,
+                "published": r.release.published,
+                "users": r.users,
+            })
+        })
+        .collect();
+    serde_json::json!({ "counts": counts, "releases": releases })
 }
 
 /// Sums counts by `key`, busiest first.
@@ -207,7 +332,13 @@ fn table_md(out: &mut String, headers: &[&str], rows: &[(Vec<String>, Counts)]) 
     out.push('\n');
 }
 
-fn render(table: &Table, users: &[String], from: NaiveDate, to: NaiveDate) -> String {
+fn render(
+    table: &Table,
+    releases: &[ReleaseRow],
+    users: &[String],
+    from: NaiveDate,
+    to: NaiveDate,
+) -> String {
     let mut out = format!("# GitHub activity, {from} to {to}\n\n");
     let logins: Vec<String> = users.iter().map(|u| format!("@{u}")).collect();
     writeln!(out, "Users: {}\n", logins.join(", ")).unwrap();
@@ -239,6 +370,25 @@ fn render(table: &Table, users: &[String], from: NaiveDate, to: NaiveDate) -> St
         table_md(&mut out, &["User"], &with_total(rows));
     }
 
+    if !releases.is_empty() {
+        out.push_str("## Releases\n\n| Project | Repository | Release | Published | Users |\n| --- | --- | --- | --- | --- |\n");
+        for r in releases {
+            let users: Vec<String> = r.users.iter().map(|u| format!("@{u}")).collect();
+            let date = r.release.published.get(..10).unwrap_or_default();
+            writeln!(
+                out,
+                "| {} | {} | [{}]({}) | {date} | {} |",
+                r.project,
+                r.repo,
+                r.release.tag,
+                r.release.url,
+                users.join(", ")
+            )
+            .unwrap();
+        }
+        out.push('\n');
+    }
+
     out.push_str("## Details\n");
     for (project, _) in totals_by(table, |k| k.0.clone()) {
         writeln!(out, "\n### {project}\n").unwrap();
@@ -252,6 +402,7 @@ fn render(table: &Table, users: &[String], from: NaiveDate, to: NaiveDate) -> St
     }
     out.push_str(
         "Commits count default branches only. Comments are issue and PR conversation comments. \
+         Releases count each user once per release they authored, reviewed or committed to. \
          Private repositories count only when the gh token can see them.\n",
     );
     out
@@ -294,12 +445,40 @@ mod tests {
     #[test]
     fn render_sorts_and_totals() {
         let mut table = Table::new();
-        table.insert(("A".into(), "o/a".into(), "u".into()), [1, 0, 0, 0, 0, 0]);
-        table.insert(("B".into(), "o/b".into(), "u".into()), [5, 1, 1, 0, 0, 2]);
+        table.insert(
+            ("A".into(), "o/a".into(), "u".into()),
+            [1, 0, 0, 0, 0, 0, 0],
+        );
+        table.insert(
+            ("B".into(), "o/b".into(), "u".into()),
+            [5, 1, 1, 0, 0, 2, 1],
+        );
         let day = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
-        let md = render(&table, &["u".into()], day, day);
+        let release = github::Release {
+            tag: "1.0.0".into(),
+            url: "https://x/1.0.0".into(),
+            published: "2026-10-01T10:00:00Z".into(),
+            older: Vec::new(),
+        };
+        let row = ReleaseRow {
+            project: "B".into(),
+            repo: "o/b".into(),
+            release,
+            users: ["u".to_string()].into(),
+        };
+        let md = render(&table, &[row], &["u".into()], day, day);
         assert!(md.find("| B | 5").unwrap() < md.find("| A | 1").unwrap());
-        assert!(md.contains("| **Total** | 6 | 1 | 1 | 0 | 0 | 2 |"));
+        assert!(md.contains("| **Total** | 6 | 1 | 1 | 0 | 0 | 2 | 1 |"));
+        assert!(md.contains("| B | o/b | [1.0.0](https://x/1.0.0) | 2026-10-01 | @u |"));
         assert!(!md.contains("## By user"));
+    }
+
+    #[test]
+    fn parallel_keeps_order() {
+        let items: Vec<u32> = (0..50).collect();
+        assert_eq!(
+            parallel(&items, 8, |i| i * 2),
+            (0..50).map(|i| i * 2).collect::<Vec<_>>()
+        );
     }
 }

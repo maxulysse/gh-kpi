@@ -2,7 +2,7 @@
 
 Report the GitHub activity of one or more users over a period, grouped by project, as a Markdown report (and optional JSON).
 
-Counts per repository and user: commits, PRs opened, PRs merged, reviews, issues opened, comments.
+Counts per repository and user: commits, PRs opened, PRs merged, reviews, issues opened, comments, releases. Lists the releases the users contributed to.
 
 ## Usage
 
@@ -27,5 +27,6 @@ See [`gh-kpi.example.toml`](gh-kpi.example.toml): `users`, `include`, `exclude` 
 - Commits, PRs opened, reviews, issues: the user's contribution graph (`contributionsCollection`), as on their profile. Commits count on default branches of non-fork repos only.
 - PRs merged: search `is:pr is:merged author:<user> merged:<from>..<to>`, so it includes PRs opened before the period.
 - Comments: issue and PR conversation comments (`issueComments`). Review comments are part of reviews.
+- Releases: published in the period, in repos with activity in the period or the year before. A user is credited when they authored a commit in the release, or authored or reviewed one of its PRs. The release is compared with the newest older release it descends from (skipping other release lines). The commits of the PRs in that range count too, so a squash-merged `dev -> main` release PR still credits the PRs merged into `dev`.
 
 Days are UTC. Private repositories count only when the `gh` token can see them.
