@@ -1,4 +1,4 @@
-# Copy to gh-activity.toml and pass with --config. CLI flags replace these lists.
+# Copy to gh-kpi.toml and pass with --config. CLI flags replace these lists.
 
 # GitHub logins to report on (default: the gh user).
 users = ["maxulysse", "ewels"]
