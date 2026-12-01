@@ -2,6 +2,7 @@ use chrono::{Days, NaiveDate};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::process::Command;
+use std::time::Duration;
 
 pub const METRICS: [&str; 7] = [
     "Commits",
@@ -27,17 +28,34 @@ pub struct Event {
     pub count: u64,
 }
 
+/// Runs `gh api` with `args`. When rate limited, waits a minute and retries, up to 3 times.
+fn gh_api(args: &[String]) -> Result<Vec<u8>, String> {
+    let mut retries = 0;
+    loop {
+        let out = Command::new("gh")
+            .arg("api")
+            .args(args)
+            .output()
+            .map_err(|e| format!("cannot run gh: {e}"))?;
+        if out.status.success() {
+            return Ok(out.stdout);
+        }
+        let error = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if retries == 3 || !error.to_lowercase().contains("rate limit") {
+            return Err(error);
+        }
+        retries += 1;
+        eprintln!("rate limited, retrying in 60s: {error}");
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
 fn graphql(query: &str, vars: &[(&str, &str)]) -> Result<Value, String> {
-    let mut cmd = Command::new("gh");
-    cmd.args(["api", "graphql", "-f", &format!("query={query}")]);
+    let mut args = vec!["graphql".to_string(), "-f".into(), format!("query={query}")];
     for (key, value) in vars {
-        cmd.args(["-f", &format!("{key}={value}")]);
+        args.extend(["-f".into(), format!("{key}={value}")]);
     }
-    let out = cmd.output().map_err(|e| format!("cannot run gh: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    let mut value: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    let mut value: Value = serde_json::from_slice(&gh_api(&args)?).map_err(|e| e.to_string())?;
     if let Some(errors) = value.get("errors") {
         return Err(errors.to_string());
     }
@@ -115,6 +133,7 @@ fn contributions(login: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Even
 const SEARCH: &str = r#"
 query($q: String!, $after: String) {
   search(query: $q, type: ISSUE, first: 100, after: $after) {
+    issueCount
     pageInfo { hasNextPage endCursor }
     nodes { ... on PullRequest { repository { nameWithOwner } } }
   }
@@ -124,39 +143,39 @@ query($q: String!, $after: String) {
 /// `(sha, author login)`.
 type Commit = (String, String);
 
-/// Searches 30-day windows to stay under GitHub's 1000-result cap per search.
+/// Halves the period while a search finds more than GitHub's 1000-result cap.
 fn merged_prs(login: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Event>, String> {
+    let query = format!("is:pr is:merged author:{login} merged:{from}..{to}");
     let mut events = Vec::new();
-    let mut start = from;
-    while start <= to {
-        let end = (start + Days::new(29)).min(to);
-        let query = format!("is:pr is:merged author:{login} merged:{start}..{end}");
-        let mut after: Option<String> = None;
-        loop {
-            let mut vars = vec![("q", query.as_str())];
-            if let Some(cursor) = &after {
-                vars.push(("after", cursor.as_str()));
-            }
-            let data = graphql(SEARCH, &vars)?;
-            let search = &data["search"];
-            for node in nodes(search) {
-                events.push(Event {
-                    repo: node["repository"]["nameWithOwner"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string(),
-                    metric: PRS_MERGED,
-                    count: 1,
-                });
-            }
-            match next_cursor(search) {
-                Some(cursor) => after = Some(cursor),
-                None => break,
-            }
+    let mut after: Option<String> = None;
+    loop {
+        let mut vars = vec![("q", query.as_str())];
+        if let Some(cursor) = &after {
+            vars.push(("after", cursor.as_str()));
         }
-        start = end + Days::new(1);
+        let data = graphql(SEARCH, &vars)?;
+        let search = &data["search"];
+        if search["issueCount"].as_u64().unwrap_or(0) > 1000 && from < to {
+            let mid = from + Days::new((to - from).num_days() as u64 / 2);
+            let mut events = merged_prs(login, from, mid)?;
+            events.extend(merged_prs(login, mid + Days::new(1), to)?);
+            return Ok(events);
+        }
+        for node in nodes(search) {
+            events.push(Event {
+                repo: node["repository"]["nameWithOwner"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                metric: PRS_MERGED,
+                count: 1,
+            });
+        }
+        match next_cursor(search) {
+            Some(cursor) => after = Some(cursor),
+            None => return Ok(events),
+        }
     }
-    Ok(events)
 }
 
 /// Repos where `login` committed, opened PRs or issues, or reviewed between `from` and `to`.
@@ -171,6 +190,7 @@ pub fn contributed_repos(
         .collect())
 }
 
+#[derive(Clone)]
 pub struct Release {
     pub tag: String,
     pub url: String,
@@ -179,22 +199,52 @@ pub struct Release {
     pub older: Vec<(String, String)>,
 }
 
-const RELEASES_QUERY: &str = r#"
-query($owner: String!, $name: String!) {
-  repository(owner: $owner, name: $name) {
-    releases(first: 100, orderBy: {field: CREATED_AT, direction: DESC}) {
-      nodes { tagName url publishedAt isDraft }
-    }
-  }
-}
-"#;
-
 // shortcut: only the 100 newest releases are read, page them for repos releasing more since --from.
-/// Releases of `repo` published between `from` and `to`.
-pub fn releases(repo: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Release>, String> {
-    let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
-    let data = graphql(RELEASES_QUERY, &[("owner", owner), ("name", name)])?;
-    let mut published: Vec<(String, String, String)> = data["repository"]["releases"]["nodes"]
+const RELEASES_FIELDS: &str = "releases(first: 100, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { tagName url publishedAt isDraft } }";
+
+/// Releases published between `from` and `to` of each of `repos`, in order, 20 repos per query.
+/// A failed batch is retried repo by repo, so one bad repo does not hide the others.
+pub fn releases(
+    repos: &[String],
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Vec<Result<Vec<Release>, String>> {
+    let mut found = Vec::new();
+    for batch in repos.chunks(20) {
+        match query_releases(batch) {
+            Ok(nodes) => found.extend(nodes.into_iter().map(Ok)),
+            Err(_) => {
+                found.extend(batch.iter().map(|repo| {
+                    query_releases(std::slice::from_ref(repo)).map(|mut n| n.remove(0))
+                }))
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|nodes| nodes.map(|nodes| in_period(&nodes, from, to)))
+        .collect()
+}
+
+/// The release nodes of each of `repos`, in one query.
+fn query_releases(repos: &[String]) -> Result<Vec<Value>, String> {
+    let fields: String = repos
+        .iter()
+        .enumerate()
+        .map(|(i, repo)| {
+            let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
+            format!("r{i}: repository(owner: {owner:?}, name: {name:?}) {{ {RELEASES_FIELDS} }}\n")
+        })
+        .collect();
+    let mut data = graphql(&format!("query {{\n{fields}}}"), &[])?;
+    Ok((0..repos.len())
+        .map(|i| data[format!("r{i}")]["releases"]["nodes"].take())
+        .collect())
+}
+
+/// Non-draft releases among `nodes` published between `from` and `to`.
+fn in_period(nodes: &Value, from: NaiveDate, to: NaiveDate) -> Vec<Release> {
+    let mut published: Vec<(String, String, String)> = nodes
         .as_array()
         .into_iter()
         .flatten()
@@ -206,7 +256,7 @@ pub fn releases(repo: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Releas
         .collect();
     published.sort_by(|a, b| b.0.cmp(&a.0));
     let (from, to) = (from.to_string(), to.to_string());
-    Ok(published
+    published
         .iter()
         .enumerate()
         .filter(|(_, (date, ..))| {
@@ -224,43 +274,58 @@ pub fn releases(repo: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Releas
                 .map(|(date, tag, _)| (tag.clone(), date.clone()))
                 .collect(),
         })
-        .collect())
+        .collect()
 }
 
 /// Lowercase logins of the authors of the commits since the newest older release that `release`
 /// builds on (skipping releases from other branches), and of the authors and reviewers of their PRs.
-/// `None` for a first release.
+/// Without such a release, counts from the newest one it shares history with. `None` for a first release.
 pub fn contributors(repo: &str, release: &Release) -> Result<Option<BTreeSet<String>>, String> {
     if release.older.is_empty() {
         return Ok(None);
     }
+    let mut diverged = None;
     for (base, since) in &release.older {
-        // Unrelated histories answer 404, so an error means "not an ancestor".
+        // Unrelated histories answer 404, so an error means "no shared history".
         let status = rest(
             &format!("repos/{repo}/compare/{base}...{}", release.tag),
             ".status",
             false,
-        );
-        if status.is_ok_and(|s| matches!(s.trim(), "ahead" | "identical")) {
-            let commits = compare(repo, base, &release.tag)?;
-            let mut logins: BTreeSet<String> = commits
-                .iter()
-                .map(|(_, login)| login.to_lowercase())
-                .collect();
-            let shas: Vec<String> = commits.into_iter().map(|(sha, _)| sha).collect();
-            // Commits of the release PRs, so a squashed `dev -> main` PR still credits the PRs merged into `dev`.
-            let inner: Vec<String> = pull_requests(repo, &shas, since, true, &mut logins)?
-                .into_iter()
-                .filter(|sha| !shas.contains(sha))
-                .collect();
-            pull_requests(repo, &inner, since, false, &mut logins)?;
-            return Ok(Some(logins));
+        )
+        .unwrap_or_default();
+        match status.trim() {
+            "ahead" | "identical" => {
+                return logins_since(repo, base, since, &release.tag).map(Some);
+            }
+            "diverged" => _ = diverged.get_or_insert((base, since)),
+            _ => {}
         }
     }
-    Err(format!(
-        "{repo} {}: no older release is an ancestor",
-        release.tag
-    ))
+    let (base, since) = diverged
+        .ok_or_else(|| format!("{repo} {}: no older release shares history", release.tag))?;
+    logins_since(repo, base, since, &release.tag).map(Some)
+}
+
+/// Logins credited for the commits from `base`, published at `since`, to `tag`.
+fn logins_since(
+    repo: &str,
+    base: &str,
+    since: &str,
+    tag: &str,
+) -> Result<BTreeSet<String>, String> {
+    let commits = compare(repo, base, tag)?;
+    let mut logins: BTreeSet<String> = commits
+        .iter()
+        .map(|(_, login)| login.to_lowercase())
+        .collect();
+    let shas: Vec<String> = commits.into_iter().map(|(sha, _)| sha).collect();
+    // Commits of the release PRs, so a squashed `dev -> main` PR still credits the PRs merged into `dev`.
+    let inner: Vec<String> = pull_requests(repo, &shas, since, true, &mut logins)?
+        .into_iter()
+        .filter(|sha| !shas.contains(sha))
+        .collect();
+    pull_requests(repo, &inner, since, false, &mut logins)?;
+    Ok(logins)
 }
 
 // shortcut: reads the first 100 reviews and last 250 commits of each PR, page them for bigger PRs.
@@ -359,19 +424,12 @@ pub fn reviewed_before(repo: &str, user: &str, published: &str) -> Result<bool, 
 }
 
 fn rest(path: &str, jq: &str, paginate: bool) -> Result<String, String> {
-    let mut cmd = Command::new("gh");
-    cmd.args(["api", path, "--jq", jq]);
+    let mut args = vec![path.to_string(), "--jq".into(), jq.to_string()];
     if paginate {
-        cmd.arg("--paginate");
+        args.push("--paginate".into());
     }
-    let out = cmd.output().map_err(|e| format!("cannot run gh: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{path}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    let out = gh_api(&args).map_err(|e| format!("{path}: {e}"))?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 const COMMENTS_QUERY: &str = r#"

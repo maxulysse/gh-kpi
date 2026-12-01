@@ -152,9 +152,14 @@ fn run(args: Args) -> Result<(), String> {
 
     // Releases of every repo with activity in the period or the year before.
     repos.extend(table.keys().map(|k| k.1.clone()));
-    let credited = parallel(&repos.iter().collect::<Vec<_>>(), 8, |repo| {
-        repo_releases(repo, args.from, args.to, &users)
-    });
+    let repos: Vec<String> = repos.into_iter().collect();
+    eprintln!("fetching releases of {} repositories", repos.len());
+    let found = github::releases(&repos, args.from, args.to);
+    let credited = parallel(
+        &repos.iter().zip(found).collect::<Vec<_>>(),
+        8,
+        |(repo, found)| repo_releases(repo, found, &users),
+    );
     let mut releases = Vec::new();
     for (repo, found) in repos.iter().zip(credited) {
         let project = project_of(&projects, repo);
@@ -212,22 +217,26 @@ fn parallel<T: Sync, R: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> R +
         .collect()
 }
 
-/// Releases of `repo` in the period that one of `users` contributed to, with those users.
+/// The releases among `found` that one of `users` contributed to, with those users.
 /// Errors on one release or repo are warnings, so one bad tag does not stop the report.
 fn repo_releases(
     repo: &str,
-    from: NaiveDate,
-    to: NaiveDate,
+    found: &Result<Vec<github::Release>, String>,
     users: &[String],
 ) -> Vec<(github::Release, BTreeSet<String>)> {
-    eprintln!("checking releases of {repo}");
-    let found = github::releases(repo, from, to).unwrap_or_else(|e| {
-        eprintln!("warning: {repo}: {e}");
-        Vec::new()
-    });
+    let found = match found {
+        Ok(found) => found,
+        Err(e) => {
+            eprintln!("warning: {repo}: {e}");
+            return Vec::new();
+        }
+    };
+    if !found.is_empty() {
+        eprintln!("checking releases of {repo}");
+    }
     let mut credited_releases = Vec::new();
     for release in found {
-        let credited: BTreeSet<String> = match github::contributors(repo, &release) {
+        let credited: BTreeSet<String> = match github::contributors(repo, release) {
             Ok(Some(logins)) => users
                 .iter()
                 .filter(|u| logins.contains(&u.to_lowercase()))
@@ -254,7 +263,7 @@ fn repo_releases(
                 .collect(),
         };
         if !credited.is_empty() {
-            credited_releases.push((release, credited));
+            credited_releases.push((release.clone(), credited));
         }
     }
     credited_releases
@@ -351,6 +360,12 @@ fn render(
     table
         .values()
         .for_each(|c| total.iter_mut().zip(c).for_each(|(t, c)| *t += c));
+    // Several users share a release: totals count it once.
+    total[github::RELEASES] = releases.len() as u64;
+    let mut by_project = totals_by(table, |k| k.0.clone());
+    for (project, counts) in &mut by_project {
+        counts[github::RELEASES] = releases.iter().filter(|r| r.project == *project).count() as u64;
+    }
     let with_total = |rows: Vec<(String, Counts)>| -> Vec<(Vec<String>, Counts)> {
         rows.into_iter()
             .map(|(label, counts)| (vec![label], counts))
@@ -359,11 +374,7 @@ fn render(
     };
 
     out.push_str("## By project\n\n");
-    table_md(
-        &mut out,
-        &["Project"],
-        &with_total(totals_by(table, |k| k.0.clone())),
-    );
+    table_md(&mut out, &["Project"], &with_total(by_project));
     if users.len() > 1 {
         out.push_str("## By user\n\n");
         let rows = totals_by(table, |k| format!("@{}", k.2));
@@ -402,7 +413,8 @@ fn render(
     }
     out.push_str(
         "Commits count default branches only. Comments are issue and PR conversation comments. \
-         Releases count each user once per release they authored, reviewed or committed to. \
+         Releases count each user once per release they authored, reviewed or committed to; \
+         project totals count each release once. \
          Private repositories count only when the gh token can see them.\n",
     );
     out
@@ -471,6 +483,34 @@ mod tests {
         assert!(md.contains("| **Total** | 6 | 1 | 1 | 0 | 0 | 2 | 1 |"));
         assert!(md.contains("| B | o/b | [1.0.0](https://x/1.0.0) | 2026-10-01 | @u |"));
         assert!(!md.contains("## By user"));
+    }
+
+    #[test]
+    fn totals_count_shared_releases_once() {
+        let mut table = Table::new();
+        for user in ["u", "v"] {
+            table.insert(
+                ("A".into(), "o/a".into(), user.into()),
+                [0, 0, 0, 0, 0, 0, 1],
+            );
+        }
+        let release = github::Release {
+            tag: "1.0.0".into(),
+            url: "https://x/1.0.0".into(),
+            published: "2026-10-01T10:00:00Z".into(),
+            older: Vec::new(),
+        };
+        let row = ReleaseRow {
+            project: "A".into(),
+            repo: "o/a".into(),
+            release,
+            users: ["u".to_string(), "v".to_string()].into(),
+        };
+        let day = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+        let md = render(&table, &[row], &["u".into(), "v".into()], day, day);
+        assert!(md.contains("| A | 0 | 0 | 0 | 0 | 0 | 0 | 1 |"));
+        assert!(md.contains("| @u | 0 | 0 | 0 | 0 | 0 | 0 | 1 |"));
+        assert!(md.contains("| **Total** | 0 | 0 | 0 | 0 | 0 | 0 | 1 |"));
     }
 
     #[test]
