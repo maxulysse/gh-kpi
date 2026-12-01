@@ -62,6 +62,19 @@ fn graphql(query: &str, vars: &[(&str, &str)]) -> Result<Value, String> {
     Ok(value["data"].take())
 }
 
+/// Runs `fields` in one query, aliased `a0`, `a1`…, and returns their values in order.
+fn aliased(params: &str, fields: &[String], vars: &[(&str, &str)]) -> Result<Vec<Value>, String> {
+    let body: String = fields
+        .iter()
+        .enumerate()
+        .map(|(i, field)| format!("a{i}: {field}\n"))
+        .collect();
+    let mut data = graphql(&format!("query{params} {{\n{body}}}"), vars)?;
+    Ok((0..fields.len())
+        .map(|i| data[format!("a{i}")].take())
+        .collect())
+}
+
 pub fn viewer_login() -> Result<String, String> {
     let data = graphql("query { viewer { login } }", &[])?;
     Ok(data["viewer"]["login"]
@@ -146,36 +159,36 @@ type Commit = (String, String);
 /// Halves the period while a search finds more than GitHub's 1000-result cap.
 fn merged_prs(login: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Event>, String> {
     let query = format!("is:pr is:merged author:{login} merged:{from}..{to}");
+    let mut page = search_page(&query, None)?;
+    if page["issueCount"].as_u64().unwrap_or(0) > 1000 && from < to {
+        let mid = from + Days::new((to - from).num_days() as u64 / 2);
+        let mut events = merged_prs(login, from, mid)?;
+        events.extend(merged_prs(login, mid + Days::new(1), to)?);
+        return Ok(events);
+    }
     let mut events = Vec::new();
-    let mut after: Option<String> = None;
     loop {
-        let mut vars = vec![("q", query.as_str())];
-        if let Some(cursor) = &after {
-            vars.push(("after", cursor.as_str()));
-        }
-        let data = graphql(SEARCH, &vars)?;
-        let search = &data["search"];
-        if search["issueCount"].as_u64().unwrap_or(0) > 1000 && from < to {
-            let mid = from + Days::new((to - from).num_days() as u64 / 2);
-            let mut events = merged_prs(login, from, mid)?;
-            events.extend(merged_prs(login, mid + Days::new(1), to)?);
-            return Ok(events);
-        }
-        for node in nodes(search) {
-            events.push(Event {
+        events.extend(nodes(&page).map(|node| {
+            Event {
                 repo: node["repository"]["nameWithOwner"]
                     .as_str()
                     .unwrap_or_default()
                     .to_string(),
                 metric: PRS_MERGED,
                 count: 1,
-            });
-        }
-        match next_cursor(search) {
-            Some(cursor) => after = Some(cursor),
+            }
+        }));
+        match next_cursor(&page) {
+            Some(cursor) => page = search_page(&query, Some(&cursor))?,
             None => return Ok(events),
         }
     }
+}
+
+fn search_page(query: &str, after: Option<&str>) -> Result<Value, String> {
+    let mut vars = vec![("q", query)];
+    vars.extend(after.map(|cursor| ("after", cursor)));
+    Ok(graphql(SEARCH, &vars)?["search"].take())
 }
 
 /// Repos where `login` committed, opened PRs or issues, or reviewed between `from` and `to`.
@@ -190,7 +203,6 @@ pub fn contributed_repos(
         .collect())
 }
 
-#[derive(Clone)]
 pub struct Release {
     pub tag: String,
     pub url: String,
@@ -228,17 +240,17 @@ pub fn releases(
 
 /// The release nodes of each of `repos`, in one query.
 fn query_releases(repos: &[String]) -> Result<Vec<Value>, String> {
-    let fields: String = repos
+    // GitHub owner and repository names are [A-Za-z0-9._-], so need no escaping.
+    let fields: Vec<String> = repos
         .iter()
-        .enumerate()
-        .map(|(i, repo)| {
+        .map(|repo| {
             let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
-            format!("r{i}: repository(owner: {owner:?}, name: {name:?}) {{ {RELEASES_FIELDS} }}\n")
+            format!("repository(owner: \"{owner}\", name: \"{name}\") {{ {RELEASES_FIELDS} }}")
         })
         .collect();
-    let mut data = graphql(&format!("query {{\n{fields}}}"), &[])?;
-    Ok((0..repos.len())
-        .map(|i| data[format!("r{i}")]["releases"]["nodes"].take())
+    Ok(aliased("", &fields, &[])?
+        .into_iter()
+        .map(|mut repository| repository["releases"]["nodes"].take())
         .collect())
 }
 
@@ -286,13 +298,13 @@ pub fn contributors(repo: &str, release: &Release) -> Result<Option<BTreeSet<Str
     }
     let mut diverged = None;
     for (base, since) in &release.older {
-        // Unrelated histories answer 404, so an error means "no shared history".
-        let status = rest(
-            &format!("repos/{repo}/compare/{base}...{}", release.tag),
-            ".status",
-            false,
-        )
-        .unwrap_or_default();
+        let path = format!("repos/{repo}/compare/{base}...{}", release.tag);
+        let status = match rest(&path, ".status", false) {
+            Ok(status) => status,
+            // Unrelated histories.
+            Err(e) if e.contains("HTTP 404") => continue,
+            Err(e) => return Err(e),
+        };
         match status.trim() {
             "ahead" | "identical" => {
                 return logins_since(repo, base, since, &release.tag).map(Some);
@@ -346,31 +358,32 @@ fn pull_requests(
     };
     let mut inner = Vec::new();
     for batch in shas.chunks(20) {
-        let objects: String = batch
+        let fields: Vec<String> = batch
             .iter()
-            .enumerate()
-            .map(|(i, sha)| {
+            .map(|sha| {
                 format!(
-                    "c{i}: object(oid: \"{sha}\") {{ ... on Commit {{ associatedPullRequests(first: 1) {{ nodes {{ \
-                     mergedAt author {{ login }} reviews(first: 100) {{ nodes {{ author {{ login }} }} }} {commits} }} }} }} }}\n"
+                    "repository(owner: $owner, name: $name) {{ object(oid: \"{sha}\") {{ ... on Commit {{ \
+                     associatedPullRequests(first: 1) {{ nodes {{ mergedAt author {{ login }} \
+                     reviews(first: 100) {{ nodes {{ author {{ login }} }} }} {commits} }} }} }} }} }}"
                 )
             })
             .collect();
-        let query = format!(
-            "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{\n{objects}}} }}"
-        );
-        let data = graphql(&query, &[("owner", owner), ("name", name)])?;
-        inner.extend(credit(&data["repository"], since, logins));
+        let vars = [("owner", owner), ("name", name)];
+        let objects: Vec<Value> = aliased("($owner: String!, $name: String!)", &fields, &vars)?
+            .into_iter()
+            .map(|mut repository| repository["object"].take())
+            .collect();
+        inner.extend(credit(&objects, since, logins));
     }
     Ok(inner)
 }
 
-/// Parses a `pull_requests` response. `since` drops the PRs and commits of the previous release
-/// that post-release syncs bring back.
-fn credit(repository: &Value, since: &str, logins: &mut BTreeSet<String>) -> Vec<String> {
+/// Parses the commit `objects` of a `pull_requests` query. `since` drops the PRs and commits
+/// of the previous release that post-release syncs bring back.
+fn credit(objects: &[Value], since: &str, logins: &mut BTreeSet<String>) -> Vec<String> {
     let login = |user: &Value| user["login"].as_str().unwrap_or_default().to_lowercase();
     let mut inner = Vec::new();
-    for object in repository.as_object().into_iter().flat_map(|o| o.values()) {
+    for object in objects {
         for pr in nodes(&object["associatedPullRequests"]) {
             if pr["mergedAt"].as_str().is_none_or(|merged| merged <= since) {
                 continue;
@@ -505,8 +518,8 @@ mod tests {
 
     #[test]
     fn credit_skips_older_prs_and_commits() {
-        let repository = serde_json::json!({
-            "c0": { "associatedPullRequests": { "nodes": [
+        let objects = [serde_json::json!(
+            { "associatedPullRequests": { "nodes": [
                 {
                     "mergedAt": "2026-10-02T00:00:00Z",
                     "author": { "login": "Releaser" },
@@ -519,9 +532,9 @@ mod tests {
                 { "mergedAt": "2026-09-01T00:00:00Z", "author": { "login": "synced" }, "reviews": { "nodes": [] } },
                 { "mergedAt": null, "author": { "login": "open" }, "reviews": { "nodes": [] } }
             ] } }
-        });
+        )];
         let mut logins = BTreeSet::new();
-        let inner = credit(&repository, "2026-10-01T00:00:00Z", &mut logins);
+        let inner = credit(&objects, "2026-10-01T00:00:00Z", &mut logins);
         assert_eq!(inner, ["new"]);
         assert_eq!(
             logins,
