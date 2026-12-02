@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Install from crates.io with `cargo install gh-recap`
+- [#9](https://github.com/maxulysse/gh-recap/pull/9) - Install from crates.io with `cargo install gh-recap`
 
 ## [0.1.0](https://github.com/maxulysse/gh-recap/releases/tag/0.1.0)
 
