@@ -39,7 +39,7 @@ Progress and warnings go to stderr.
 
 ## Output
 
-The Markdown report has totals by project, by user (with several users), the releases the users contributed to, and per-repository details:
+The Markdown report has totals by project (repos outside the config projects are grouped under their owner, org or user), by user (with several users), the releases the users contributed to, and per-repository details:
 
 ```markdown
 ## By project
