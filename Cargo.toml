@@ -2,6 +2,9 @@
 name = "gh-kpi"
 version = "0.1.0"
 edition = "2024"
+description = "Report GitHub activity of users over a period, grouped by project"
+license = "MIT"
+repository = "https://github.com/maxulysse/gh-kpi"
 
 [dependencies]
 chrono = "0.4.45"
