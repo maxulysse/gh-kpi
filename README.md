@@ -15,7 +15,7 @@ These counts show where work happened, not its value: use them to start a conver
 Needs [Rust](https://rustup.rs) 1.85 or later and an authenticated [GitHub CLI](https://cli.github.com) (`gh auth login`): every API call goes through `gh`.
 
 ```bash
-cargo install --git https://github.com/maxulysse/gh-recap
+cargo install gh-recap
 ```
 
 ## Usage
