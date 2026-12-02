@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" alt="gh-kpi" width="160"></p>
+
 # gh-kpi
 
 Report the GitHub activity of one or more users over a period, grouped by project, as a Markdown report (and optional JSON).
