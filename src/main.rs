@@ -149,8 +149,9 @@ fn run(args: Args) -> Result<(), String> {
         // Releases in the period can ship work from the year before --from.
         let lookback = (args.from - Days::new(365), args.from - Days::new(1));
         repos.extend(
-            github::contributed_repos(user, lookback.0, lookback.1)?
+            github::contributions(user, lookback.0, lookback.1)?
                 .into_iter()
+                .map(|event| event.repo)
                 .filter(|repo| keep(repo)),
         );
     }
