@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-/// Report GitHub activity (commits, PRs, reviews, issues, comments) of users over a period,
+/// Report GitHub activity (commits, PRs, reviews, issues, comments, releases) of users over a period,
 /// grouped by project.
 #[derive(Parser)]
 #[command(version)]
