@@ -1,26 +1,30 @@
-<h1><img src="assets/logo.svg" alt="gh-kpi" width="160"></h1>
+<h1><img src="assets/logo.svg" alt="gh-recap" width="160"></h1>
 
-[![CI](https://github.com/maxulysse/gh-kpi/actions/workflows/ci.yml/badge.svg)](https://github.com/maxulysse/gh-kpi/actions/workflows/ci.yml)
+[![CI](https://github.com/maxulysse/gh-recap/actions/workflows/ci.yml/badge.svg)](https://github.com/maxulysse/gh-recap/actions/workflows/ci.yml)
 
 Report the GitHub activity of one or more users over a period, grouped by project, as a Markdown report (and optional JSON).
 
 Counts per repository and user: commits, PRs opened, PRs merged, reviews, issues opened, comments, releases. Lists the releases the users contributed to.
+
+> When a measure becomes a target, it ceases to be a good measure. ([Goodhart's law](https://en.wikipedia.org/wiki/Goodhart%27s_law))
+
+These counts show where work happened, not its value: use them to start a conversation, not to rank or set targets for people.
 
 ## Install
 
 Needs [Rust](https://rustup.rs) 1.85 or later and an authenticated [GitHub CLI](https://cli.github.com) (`gh auth login`): every API call goes through `gh`.
 
 ```bash
-cargo install --git https://github.com/maxulysse/gh-kpi
+cargo install --git https://github.com/maxulysse/gh-recap
 ```
 
 ## Usage
 
 ```bash
-gh-kpi --from 2026-10-01 --to 2026-10-31                        # gh user, everything
-gh-kpi --from 2026-10-01 --to 2026-12-31 -u maxulysse -u ewels \
+gh-recap --from 2026-10-01 --to 2026-10-31                        # gh user, everything
+gh-recap --from 2026-10-01 --to 2026-12-31 -u maxulysse -u ewels \
   --include nf-core --exclude 'nf-core/website' -o report.md --json report.json
-gh-kpi --from 2026-01-01 --to 2026-12-31 -c gh-kpi.toml
+gh-recap --from 2026-01-01 --to 2026-12-31 -c gh-recap.toml
 ```
 
 | Option           | Description                                                                        |
@@ -60,7 +64,7 @@ The JSON has `counts`, one object per project, repo and user with one field per 
 
 ## Config
 
-See [`gh-kpi.example.toml`](gh-kpi.example.toml): `users`, `include`, `exclude` and `[[project]]` tables mapping repo patterns to a project name. First matching project wins, unmatched repos are grouped by owner. CLI flags replace the config lists.
+See [`gh-recap.example.toml`](gh-recap.example.toml): `users`, `include`, `exclude` and `[[project]]` tables mapping repo patterns to a project name. First matching project wins, unmatched repos are grouped by owner. CLI flags replace the config lists.
 
 ## Sources
 

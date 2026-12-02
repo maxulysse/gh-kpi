@@ -1,11 +1,11 @@
 [package]
-name = "gh-kpi"
+name = "gh-recap"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Report GitHub activity of users over a period, grouped by project"
 license = "MIT"
-repository = "https://github.com/maxulysse/gh-kpi"
+repository = "https://github.com/maxulysse/gh-recap"
 
 [dependencies]
 chrono = "0.4.45"

@@ -460,7 +460,9 @@ fn render(
          Commits count default branches only. Comments are issue and PR conversation comments. \
          Releases count each user once per release they authored, reviewed or committed to; \
          project totals count each release once. \
-         Private repositories count only when the gh token can see them.",
+         Private repositories count only when the gh token can see them. \
+         These counts show where work happened, not its value: \
+         when a measure becomes a target, it ceases to be a good measure (Goodhart's law).",
     ));
     out.push('\n');
     out
