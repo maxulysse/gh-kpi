@@ -28,7 +28,8 @@ pub struct Event {
     pub count: u64,
 }
 
-/// Runs `gh api` with `args`. When rate limited, waits a minute and retries, up to 3 times.
+/// Runs `gh api` with `args`. When rate limited or on a server error, waits a minute and retries,
+/// up to 3 times.
 fn gh_api(args: &[String]) -> Result<Vec<u8>, String> {
     let mut retries = 0;
     loop {
@@ -41,11 +42,12 @@ fn gh_api(args: &[String]) -> Result<Vec<u8>, String> {
             return Ok(out.stdout);
         }
         let error = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if retries == 3 || !error.to_lowercase().contains("rate limit") {
+        let transient = error.to_lowercase().contains("rate limit") || error.contains("HTTP 50");
+        if retries == 3 || !transient {
             return Err(error);
         }
         retries += 1;
-        eprintln!("rate limited, retrying in 60s: {error}");
+        eprintln!("retrying in 60s: {error}");
         std::thread::sleep(Duration::from_secs(60));
     }
 }
@@ -472,25 +474,30 @@ fn comments(login: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Event>, S
         }
         let data = graphql(COMMENTS_QUERY, &vars)?;
         let connection = &data["user"]["issueComments"];
-        for node in nodes(connection) {
-            let created = day(&node["createdAt"]);
-            if created >= from.as_str() && created <= to.as_str() {
-                events.push(Event {
-                    repo: repo_name(node),
-                    metric: COMMENTS,
-                    count: 1,
-                });
-            }
-        }
-        // createdAt <= updatedAt, so once updates predate the period, so do creations.
-        let oldest_update = nodes(connection)
-            .last()
-            .map_or("", |n| day(&n["updatedAt"]));
+        let (page, more) = comment_page(connection, &from, &to);
+        events.extend(page);
         match next_cursor(connection) {
-            Some(cursor) if oldest_update >= from.as_str() => after = Some(cursor),
+            Some(cursor) if more => after = Some(cursor),
             _ => return Ok(events),
         }
     }
+}
+
+/// The comments of one page created between `from` and `to`, and whether older pages can hold more.
+fn comment_page(connection: &Value, from: &str, to: &str) -> (Vec<Event>, bool) {
+    let events = nodes(connection)
+        .filter(|node| (from..=to).contains(&day(&node["createdAt"])))
+        .map(|node| Event {
+            repo: repo_name(node),
+            metric: COMMENTS,
+            count: 1,
+        })
+        .collect();
+    // createdAt <= updatedAt, so once updates predate the period, so do creations.
+    let more = nodes(connection)
+        .last()
+        .is_some_and(|n| day(&n["updatedAt"]) >= from);
+    (events, more)
 }
 
 fn next_cursor(connection: &Value) -> Option<String> {
@@ -571,6 +578,45 @@ mod tests {
             logins,
             ["coder", "releaser", "reviewer"].map(String::from).into()
         );
+    }
+
+    #[test]
+    fn comment_page_stops_once_updates_predate_period() {
+        let comment = |created: &str, updated: &str| {
+            serde_json::json!({
+                "createdAt": created,
+                "updatedAt": updated,
+                "repository": { "nameWithOwner": "o/r" }
+            })
+        };
+        let page = |nodes: Vec<Value>| serde_json::json!({ "nodes": nodes });
+        let (from, to) = ("2026-10-01", "2026-10-31");
+
+        // Created before the period but edited in it: not counted, older pages may still count.
+        let (events, more) = comment_page(
+            &page(vec![
+                comment("2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z"),
+                comment("2026-10-31T23:59:59Z", "2026-10-31T23:59:59Z"),
+                comment("2026-10-01T00:00:00Z", "2026-10-15T00:00:00Z"),
+                comment("2026-09-30T23:59:59Z", "2026-10-01T00:00:00Z"),
+            ]),
+            from,
+            to,
+        );
+        assert_eq!(events.len(), 2);
+        assert!(more);
+
+        let (events, more) = comment_page(
+            &page(vec![comment(
+                "2026-09-01T00:00:00Z",
+                "2026-09-30T23:59:59Z",
+            )]),
+            from,
+            to,
+        );
+        assert!(events.is_empty());
+        assert!(!more);
+        assert!(!comment_page(&page(vec![]), from, to).1);
     }
 
     #[test]
