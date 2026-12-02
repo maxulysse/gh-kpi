@@ -149,8 +149,9 @@ fn run(args: Args) -> Result<(), String> {
         // Releases in the period can ship work from the year before --from.
         let lookback = (args.from - Days::new(365), args.from - Days::new(1));
         repos.extend(
-            github::contributed_repos(user, lookback.0, lookback.1)?
+            github::contributions(user, lookback.0, lookback.1)?
                 .into_iter()
+                .map(|event| event.repo)
                 .filter(|repo| keep(repo)),
         );
     }
@@ -321,23 +322,68 @@ fn totals_by<K: Ord>(
     rows
 }
 
-fn table_md(out: &mut String, headers: &[&str], rows: &[(Vec<String>, Counts)]) {
+fn counts_md(out: &mut String, headers: &[&str], rows: &[(Vec<String>, Counts)]) {
     let header: Vec<&str> = headers.iter().copied().chain(METRICS).collect();
-    let align: Vec<&str> = headers
+    let rows: Vec<Vec<String>> = rows
         .iter()
-        .map(|_| "---")
-        .chain(METRICS.map(|_| "--:"))
+        .map(|(labels, counts)| {
+            labels
+                .iter()
+                .cloned()
+                .chain(counts.iter().map(u64::to_string))
+                .collect()
+        })
         .collect();
-    writeln!(out, "| {} |\n| {} |", header.join(" | "), align.join(" | ")).unwrap();
-    for (labels, counts) in rows {
-        let cells: Vec<String> = labels
+    table_md(out, &header, METRICS.len(), &rows);
+}
+
+/// Writes a table padded the way prettier formats it. The last `right` columns align right.
+fn table_md(out: &mut String, header: &[&str], right: usize, rows: &[Vec<String>]) {
+    let left = header.len() - right;
+    let mut widths: Vec<usize> = header.iter().map(|h| h.chars().count().max(3)).collect();
+    for row in rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let mut line = |cells: Vec<String>| writeln!(out, "| {} |", cells.join(" | ")).unwrap();
+    let pad = |i: usize, cell: &str| match i < left {
+        true => format!("{cell:<0$}", widths[i]),
+        false => format!("{cell:>0$}", widths[i]),
+    };
+    line(header.iter().enumerate().map(|(i, h)| pad(i, h)).collect());
+    line(
+        widths
             .iter()
-            .cloned()
-            .chain(counts.iter().map(u64::to_string))
-            .collect();
-        writeln!(out, "| {} |", cells.join(" | ")).unwrap();
+            .enumerate()
+            .map(|(i, &w)| match i < left {
+                true => "-".repeat(w),
+                false => "-".repeat(w - 1) + ":",
+            })
+            .collect(),
+    );
+    for row in rows {
+        line(row.iter().enumerate().map(|(i, c)| pad(i, c)).collect());
     }
     out.push('\n');
+}
+
+/// `text` broken at spaces into lines of at most 80 characters, as markdownlint wants.
+fn wrap(text: &str) -> String {
+    let mut out = String::new();
+    let mut width = 0;
+    for word in text.split(' ') {
+        if width > 0 && width + 1 + word.len() > 80 {
+            out.push('\n');
+            width = 0;
+        } else if width > 0 {
+            out.push(' ');
+            width += 1;
+        }
+        out.push_str(word);
+        width += word.len();
+    }
+    out
 }
 
 fn render(
@@ -350,13 +396,12 @@ fn render(
 ) -> String {
     let mut out = format!("# GitHub activity, {from} to {to}\n\n");
     let logins: Vec<String> = users.iter().map(|u| format!("@{u}")).collect();
-    writeln!(out, "Users: {}\n", logins.join(", ")).unwrap();
+    writeln!(out, "{}\n", wrap(&format!("Users: {}", logins.join(", ")))).unwrap();
     if unchecked > 0 {
-        writeln!(
-            out,
-            "**Incomplete:** {unchecked} repositories or releases could not be checked for releases, see the warnings.\n"
-        )
-        .unwrap();
+        let incomplete = format!(
+            "**Incomplete:** {unchecked} repositories or releases could not be checked for releases, see the warnings."
+        );
+        writeln!(out, "{}\n", wrap(&incomplete)).unwrap();
     }
     let rows = totals_by(table, releases, Key::clone);
     if rows.is_empty() {
@@ -374,30 +419,30 @@ fn render(
 
     out.push_str("## By project\n\n");
     let by_project = totals_by(table, releases, |k| k.0.clone());
-    table_md(&mut out, &["Project"], &with_total(&by_project));
+    counts_md(&mut out, &["Project"], &with_total(&by_project));
     if users.len() > 1 {
         out.push_str("## By user\n\n");
         let by_user = totals_by(table, releases, |k| format!("@{}", k.2));
-        table_md(&mut out, &["User"], &with_total(&by_user));
+        counts_md(&mut out, &["User"], &with_total(&by_user));
     }
 
     if !releases.is_empty() {
-        out.push_str("## Releases\n\n| Project | Repository | Release | Published | Users |\n| --- | --- | --- | --- | --- |\n");
-        for r in releases {
-            let users: Vec<String> = r.users.iter().map(|u| format!("@{u}")).collect();
-            let date = r.release.published.get(..10).unwrap_or_default();
-            writeln!(
-                out,
-                "| {} | {} | [{}]({}) | {date} | {} |",
-                r.project,
-                r.repo,
-                r.release.tag,
-                r.release.url,
-                users.join(", ")
-            )
-            .unwrap();
-        }
-        out.push('\n');
+        out.push_str("## Releases\n\n");
+        let rows: Vec<Vec<String>> = releases
+            .iter()
+            .map(|r| {
+                let users: Vec<String> = r.users.iter().map(|u| format!("@{u}")).collect();
+                vec![
+                    r.project.clone(),
+                    r.repo.clone(),
+                    format!("[{}]({})", r.release.tag, r.release.url),
+                    r.release.published.get(..10).unwrap_or_default().into(),
+                    users.join(", "),
+                ]
+            })
+            .collect();
+        let header = ["Project", "Repository", "Release", "Published", "Users"];
+        table_md(&mut out, &header, 0, &rows);
     }
 
     out.push_str("## Details\n");
@@ -408,14 +453,16 @@ fn render(
             .filter(|((p, ..), _)| p == project)
             .map(|((_, repo, user), counts)| (vec![repo.clone(), format!("@{user}")], *counts))
             .collect();
-        table_md(&mut out, &["Repository", "User"], &details);
+        counts_md(&mut out, &["Repository", "User"], &details);
     }
-    out.push_str(
-        "Commits count default branches only. Comments are issue and PR conversation comments. \
+    out.push_str(&wrap(
+        "Repositories outside the config projects are grouped under their owner (org or user). \
+         Commits count default branches only. Comments are issue and PR conversation comments. \
          Releases count each user once per release they authored, reviewed or committed to; \
          project totals count each release once. \
-         Private repositories count only when the gh token can see them.\n",
-    );
+         Private repositories count only when the gh token can see them.",
+    ));
+    out.push('\n');
     out
 }
 
@@ -453,6 +500,36 @@ mod tests {
         assert_eq!(project_of(&projects, "maxulysse/nf-arts"), "maxulysse");
     }
 
+    /// `md` without the table padding.
+    fn squash(md: &str) -> String {
+        md.split(' ')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn table_md_pads_like_prettier() {
+        let mut out = String::new();
+        let rows = [["nf-core", "12"], ["**Total**", "3"]].map(|r| r.map(String::from).to_vec());
+        table_md(&mut out, &["Project", "N"], 1, &rows);
+        assert_eq!(
+            out,
+            "| Project   |   N |\n\
+             | --------- | --: |\n\
+             | nf-core   |  12 |\n\
+             | **Total** |   3 |\n\n"
+        );
+    }
+
+    #[test]
+    fn wrap_breaks_at_80() {
+        let text = ["word"; 30].join(" ");
+        let wrapped = wrap(&text);
+        assert!(wrapped.lines().all(|line| line.len() <= 80));
+        assert_eq!(wrapped.replace('\n', " "), text);
+    }
+
     #[test]
     fn render_sorts_and_totals() {
         let mut table = Table::new();
@@ -477,7 +554,7 @@ mod tests {
             release,
             users: ["u".to_string()].into(),
         };
-        let md = render(&table, &[row], 0, &["u".into()], day, day);
+        let md = squash(&render(&table, &[row], 0, &["u".into()], day, day));
         assert!(md.find("| B | 5").unwrap() < md.find("| A | 1").unwrap());
         assert!(md.contains("| **Total** | 6 | 1 | 1 | 0 | 0 | 2 | 1 |"));
         assert!(md.contains("| B | o/b | [1.0.0](https://x/1.0.0) | 2026-10-01 | @u |"));
@@ -499,14 +576,14 @@ mod tests {
             users: ["u".to_string(), "v".to_string()].into(),
         };
         let day = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
-        let md = render(
+        let md = squash(&render(
             &Table::new(),
             &[row],
             2,
             &["u".into(), "v".into()],
             day,
             day,
-        );
+        ));
         assert!(md.contains("**Incomplete:** 2 repositories or releases"));
         assert!(md.contains("| A | 0 | 0 | 0 | 0 | 0 | 0 | 1 |"));
         assert!(md.contains("| @u | 0 | 0 | 0 | 0 | 0 | 0 | 1 |"));

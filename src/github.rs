@@ -107,7 +107,7 @@ query($login: String!, $from: DateTime!, $to: DateTime!) {
 
 /// Commits, opened PRs, reviews and opened issues, from the contribution graph.
 /// GitHub limits one query to one year, so longer periods are split.
-fn contributions(login: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Event>, String> {
+pub fn contributions(login: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Event>, String> {
     let mut events = Vec::new();
     let mut start = from;
     while start <= to {
@@ -129,10 +129,7 @@ fn contributions(login: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Even
         ] {
             for entry in collection[field].as_array().into_iter().flatten() {
                 events.push(Event {
-                    repo: entry["repository"]["nameWithOwner"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string(),
+                    repo: repo_name(entry),
                     metric,
                     count: entry["contributions"]["totalCount"].as_u64().unwrap_or(0),
                 });
@@ -168,15 +165,10 @@ fn merged_prs(login: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Event>,
     }
     let mut events = Vec::new();
     loop {
-        events.extend(nodes(&page).map(|node| {
-            Event {
-                repo: node["repository"]["nameWithOwner"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-                metric: PRS_MERGED,
-                count: 1,
-            }
+        events.extend(nodes(&page).map(|node| Event {
+            repo: repo_name(node),
+            metric: PRS_MERGED,
+            count: 1,
         }));
         match next_cursor(&page) {
             Some(cursor) => page = search_page(&query, Some(&cursor))?,
@@ -189,18 +181,6 @@ fn search_page(query: &str, after: Option<&str>) -> Result<Value, String> {
     let mut vars = vec![("q", query)];
     vars.extend(after.map(|cursor| ("after", cursor)));
     Ok(graphql(SEARCH, &vars)?["search"].take())
-}
-
-/// Repos where `login` committed, opened PRs or issues, or reviewed between `from` and `to`.
-pub fn contributed_repos(
-    login: &str,
-    from: NaiveDate,
-    to: NaiveDate,
-) -> Result<Vec<String>, String> {
-    Ok(contributions(login, from, to)?
-        .into_iter()
-        .map(|event| event.repo)
-        .collect())
 }
 
 pub struct Release {
@@ -289,30 +269,39 @@ fn in_period(nodes: &Value, from: NaiveDate, to: NaiveDate) -> Vec<Release> {
         .collect()
 }
 
-/// Lowercase logins of the authors of the commits since the newest older release that `release`
-/// builds on (skipping releases from other branches), and of the authors and reviewers of their PRs.
-/// Without such a release, counts from the newest one it shares history with. `None` for a first release.
+/// Lowercase logins of the authors of the commits of `release` since the older release picked by
+/// `base_range`, and of the authors and reviewers of their PRs. `None` for a first release.
 pub fn contributors(repo: &str, release: &Release) -> Result<Option<BTreeSet<String>>, String> {
     if release.older.is_empty() {
         return Ok(None);
     }
+    let (commits, since) = base_range(&release.older, |base| compare(repo, base, &release.tag))?
+        .ok_or_else(|| format!("{repo} {}: no older release shares history", release.tag))?;
+    logins_since(repo, commits, since).map(Some)
+}
+
+/// The commits since the newest of the `older` releases (tag, publication time) that `compare`
+/// finds behind the release (skipping releases from other branches), else since the newest one
+/// it shares history with, and that release's publication time.
+fn base_range(
+    older: &[(String, String)],
+    compare: impl Fn(&str) -> Result<(String, Vec<Commit>), String>,
+) -> Result<Option<(Vec<Commit>, &str)>, String> {
     let mut diverged = None;
-    for (base, since) in &release.older {
-        let (status, commits) = match compare(repo, base, &release.tag) {
+    for (base, since) in older {
+        let (status, commits) = match compare(base) {
             Ok(found) => found,
             // Unrelated histories.
             Err(e) if e.contains("HTTP 404") => continue,
             Err(e) => return Err(e),
         };
         match status.as_str() {
-            "ahead" | "identical" => return logins_since(repo, commits, since).map(Some),
-            "diverged" => _ = diverged.get_or_insert((commits, since)),
+            "ahead" | "identical" => return Ok(Some((commits, since.as_str()))),
+            "diverged" => _ = diverged.get_or_insert((commits, since.as_str())),
             _ => {}
         }
     }
-    let (commits, since) = diverged
-        .ok_or_else(|| format!("{repo} {}: no older release shares history", release.tag))?;
-    logins_since(repo, commits, since).map(Some)
+    Ok(diverged)
 }
 
 /// Logins credited for `commits`, made since an older release published at `since`.
@@ -342,51 +331,65 @@ fn pull_requests(
     logins: &mut BTreeSet<String>,
 ) -> Result<Vec<String>, String> {
     let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
-    let commits = if with_commits {
-        "commits(last: 250) { nodes { commit { oid committedDate author { user { login } } } } }"
-    } else {
-        ""
-    };
-    let mut inner = Vec::new();
-    for batch in shas.chunks(20) {
+    // Many commits share a PR, so find the PR ids first and fetch each PR once.
+    let mut ids = BTreeSet::new();
+    for batch in shas.chunks(100) {
         let fields: Vec<String> = batch
             .iter()
             .map(|sha| {
                 format!(
                     "repository(owner: $owner, name: $name) {{ object(oid: \"{sha}\") {{ ... on Commit {{ \
-                     associatedPullRequests(first: 1) {{ nodes {{ mergedAt author {{ login }} \
-                     reviews(first: 100) {{ nodes {{ author {{ login }} }} }} {commits} }} }} }} }} }}"
+                     associatedPullRequests(first: 1) {{ nodes {{ id }} }} }} }} }}"
                 )
             })
             .collect();
         let vars = [("owner", owner), ("name", name)];
-        let objects: Vec<Value> = aliased("($owner: String!, $name: String!)", &fields, &vars)?
-            .into_iter()
-            .map(|mut repository| repository["object"].take())
-            .collect();
-        inner.extend(credit(&objects, since, logins));
+        for repository in aliased("($owner: String!, $name: String!)", &fields, &vars)? {
+            ids.extend(
+                nodes(&repository["object"]["associatedPullRequests"])
+                    .filter_map(|pr| pr["id"].as_str().map(str::to_string)),
+            );
+        }
     }
-    Ok(inner)
+    let commits = if with_commits {
+        "commits(last: 250) { nodes { commit { oid committedDate author { user { login } } } } }"
+    } else {
+        ""
+    };
+    let ids: Vec<String> = ids.into_iter().collect();
+    let mut prs = Vec::new();
+    for batch in ids.chunks(20) {
+        // GitHub node ids are [A-Za-z0-9_=-], so need no escaping.
+        let fields: Vec<String> = batch
+            .iter()
+            .map(|id| {
+                format!(
+                    "node(id: \"{id}\") {{ ... on PullRequest {{ mergedAt author {{ login }} \
+                     reviews(first: 100) {{ nodes {{ author {{ login }} }} }} {commits} }} }}"
+                )
+            })
+            .collect();
+        prs.extend(aliased("", &fields, &[])?);
+    }
+    Ok(credit(&prs, since, logins))
 }
 
-/// Parses the commit `objects` of a `pull_requests` query. `since` drops the PRs and commits
+/// Parses the PRs of a `pull_requests` query. `since` drops the PRs and commits
 /// of the previous release that post-release syncs bring back.
-fn credit(objects: &[Value], since: &str, logins: &mut BTreeSet<String>) -> Vec<String> {
+fn credit(prs: &[Value], since: &str, logins: &mut BTreeSet<String>) -> Vec<String> {
     let login = |user: &Value| user["login"].as_str().unwrap_or_default().to_lowercase();
     let mut inner = Vec::new();
-    for object in objects {
-        for pr in nodes(&object["associatedPullRequests"]) {
-            if pr["mergedAt"].as_str().is_none_or(|merged| merged <= since) {
-                continue;
-            }
-            logins.insert(login(&pr["author"]));
-            logins.extend(nodes(&pr["reviews"]).map(|review| login(&review["author"])));
-            for node in nodes(&pr["commits"]) {
-                let commit = &node["commit"];
-                if commit["committedDate"].as_str().unwrap_or_default() > since {
-                    logins.insert(login(&commit["author"]["user"]));
-                    inner.push(commit["oid"].as_str().unwrap_or_default().to_string());
-                }
+    for pr in prs {
+        if pr["mergedAt"].as_str().is_none_or(|merged| merged <= since) {
+            continue;
+        }
+        logins.insert(login(&pr["author"]));
+        logins.extend(nodes(&pr["reviews"]).map(|review| login(&review["author"])));
+        for node in nodes(&pr["commits"]) {
+            let commit = &node["commit"];
+            if commit["committedDate"].as_str().unwrap_or_default() > since {
+                logins.insert(login(&commit["author"]["user"]));
+                inner.push(commit["oid"].as_str().unwrap_or_default().to_string());
             }
         }
     }
@@ -469,22 +472,20 @@ fn comments(login: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Event>, S
         }
         let data = graphql(COMMENTS_QUERY, &vars)?;
         let connection = &data["user"]["issueComments"];
-        let nodes = connection["nodes"].as_array().cloned().unwrap_or_default();
-        for node in &nodes {
+        for node in nodes(connection) {
             let created = day(&node["createdAt"]);
             if created >= from.as_str() && created <= to.as_str() {
                 events.push(Event {
-                    repo: node["repository"]["nameWithOwner"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string(),
+                    repo: repo_name(node),
                     metric: COMMENTS,
                     count: 1,
                 });
             }
         }
         // createdAt <= updatedAt, so once updates predate the period, so do creations.
-        let oldest_update = nodes.last().map_or("", |n| day(&n["updatedAt"]));
+        let oldest_update = nodes(connection)
+            .last()
+            .map_or("", |n| day(&n["updatedAt"]));
         match next_cursor(connection) {
             Some(cursor) if oldest_update >= from.as_str() => after = Some(cursor),
             _ => return Ok(events),
@@ -510,6 +511,13 @@ fn day(timestamp: &Value) -> &str {
 
 fn nodes(connection: &Value) -> impl Iterator<Item = &Value> {
     connection["nodes"].as_array().into_iter().flatten()
+}
+
+fn repo_name(node: &Value) -> String {
+    node["repository"]["nameWithOwner"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -543,27 +551,50 @@ mod tests {
 
     #[test]
     fn credit_skips_older_prs_and_commits() {
-        let objects = [serde_json::json!(
-            { "associatedPullRequests": { "nodes": [
-                {
-                    "mergedAt": "2026-10-02T00:00:00Z",
-                    "author": { "login": "Releaser" },
-                    "reviews": { "nodes": [{ "author": { "login": "reviewer" } }] },
-                    "commits": { "nodes": [
-                        { "commit": { "oid": "new", "committedDate": "2026-10-01T12:00:00Z", "author": { "user": { "login": "coder" } } } },
-                        { "commit": { "oid": "old", "committedDate": "2026-09-01T00:00:00Z", "author": { "user": { "login": "stale" } } } }
-                    ] }
-                },
-                { "mergedAt": "2026-09-01T00:00:00Z", "author": { "login": "synced" }, "reviews": { "nodes": [] } },
-                { "mergedAt": null, "author": { "login": "open" }, "reviews": { "nodes": [] } }
-            ] } }
-        )];
+        let prs = serde_json::json!([
+            {
+                "mergedAt": "2026-10-02T00:00:00Z",
+                "author": { "login": "Releaser" },
+                "reviews": { "nodes": [{ "author": { "login": "reviewer" } }] },
+                "commits": { "nodes": [
+                    { "commit": { "oid": "new", "committedDate": "2026-10-01T12:00:00Z", "author": { "user": { "login": "coder" } } } },
+                    { "commit": { "oid": "old", "committedDate": "2026-09-01T00:00:00Z", "author": { "user": { "login": "stale" } } } }
+                ] }
+            },
+            { "mergedAt": "2026-09-01T00:00:00Z", "author": { "login": "synced" }, "reviews": { "nodes": [] } },
+            { "mergedAt": null, "author": { "login": "open" }, "reviews": { "nodes": [] } }
+        ]);
         let mut logins = BTreeSet::new();
-        let inner = credit(&objects, "2026-10-01T00:00:00Z", &mut logins);
+        let inner = credit(prs.as_array().unwrap(), "2026-10-01T00:00:00Z", &mut logins);
         assert_eq!(inner, ["new"]);
         assert_eq!(
             logins,
             ["coder", "releaser", "reviewer"].map(String::from).into()
         );
+    }
+
+    #[test]
+    fn base_range_prefers_ancestor_then_diverged() {
+        let older = [("2.0", "t2"), ("1.0", "t1"), ("0.9", "t0")]
+            .map(|(tag, since)| (tag.to_string(), since.to_string()));
+        let found = |status: &str| Ok((status.to_string(), vec![("sha".into(), "a".into())]));
+        let missing = || Err("HTTP 404".to_string());
+
+        // A hotfix of 0.9: skips the diverged 2.0 and the unrelated 1.0.
+        let range = base_range(&older, |base| match base {
+            "2.0" => found("diverged"),
+            "1.0" => missing(),
+            _ => found("ahead"),
+        });
+        assert_eq!(range.unwrap().unwrap().1, "t0");
+
+        let range = base_range(&older, |base| match base {
+            "2.0" => missing(),
+            _ => found("diverged"),
+        });
+        assert_eq!(range.unwrap().unwrap().1, "t1");
+
+        assert!(base_range(&older, |_| missing()).unwrap().is_none());
+        assert!(base_range(&older, |_| Err("HTTP 500".into())).is_err());
     }
 }
