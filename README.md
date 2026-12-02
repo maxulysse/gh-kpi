@@ -6,6 +6,10 @@ Report the GitHub activity of one or more users over a period, grouped by projec
 
 Counts per repository and user: commits, PRs opened, PRs merged, reviews, issues opened, comments, releases. Lists the releases the users contributed to.
 
+> When a measure becomes a target, it ceases to be a good measure. ([Goodhart's law](https://en.wikipedia.org/wiki/Goodhart%27s_law))
+
+These counts show where work happened, not its value: use them to start a conversation, not to rank or set targets for people.
+
 ## Install
 
 Needs [Rust](https://rustup.rs) 1.85 or later and an authenticated [GitHub CLI](https://cli.github.com) (`gh auth login`): every API call goes through `gh`.
