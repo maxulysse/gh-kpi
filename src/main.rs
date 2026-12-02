@@ -123,6 +123,8 @@ fn run(args: Args) -> Result<(), String> {
     if users.is_empty() {
         users.push(github::viewer_login()?);
     }
+    let mut seen = BTreeSet::new();
+    users.retain(|user| seen.insert(user.to_lowercase()));
     let include = Patterns::new(&pick(args.include, config.include))?;
     let exclude = Patterns::new(&pick(args.exclude, config.exclude))?;
     let projects = config
@@ -158,22 +160,28 @@ fn run(args: Args) -> Result<(), String> {
     let repos: Vec<String> = repos.into_iter().collect();
     eprintln!("fetching releases of {} repositories", repos.len());
     let mut found = Vec::new();
+    let mut unchecked = 0;
     for (repo, result) in repos
         .iter()
         .zip(github::releases(&repos, args.from, args.to))
     {
         match result {
             Ok(list) => found.extend(list.into_iter().map(|release| (repo, release))),
-            Err(e) => eprintln!("warning: {repo}: {e}"),
+            Err(e) => {
+                eprintln!("warning: {repo}: {e}");
+                unchecked += 1;
+            }
         }
     }
     eprintln!("checking {} releases", found.len());
     let credited = parallel(&found, 8, |(repo, release)| {
-        credited_users(repo, release, &users)
+        credited_users(repo, release, &users).inspect_err(|e| eprintln!("warning: {e}"))
     });
+    unchecked += credited.iter().filter(|users| users.is_err()).count();
     let mut releases: Vec<ReleaseRow> = found
         .into_iter()
         .zip(credited)
+        .filter_map(|(found, users)| Some((found, users.ok()?)))
         .filter(|(_, users)| !users.is_empty())
         .map(|((repo, release), users)| ReleaseRow {
             project: project_of(&projects, repo),
@@ -186,7 +194,7 @@ fn run(args: Args) -> Result<(), String> {
         (&a.project, &a.release.published).cmp(&(&b.project, &b.release.published))
     });
 
-    let report = render(&table, &releases, &users, args.from, args.to);
+    let report = render(&table, &releases, unchecked, &users, args.from, args.to);
     match &args.output {
         Some(path) => {
             std::fs::write(path, report).map_err(|e| format!("{}: {e}", path.display()))?
@@ -224,34 +232,28 @@ fn parallel<T: Sync, R: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> R +
 }
 
 /// The `users` who contributed to `release`.
-/// Errors are warnings, so one bad tag does not stop the report.
-fn credited_users(repo: &str, release: &github::Release, users: &[String]) -> BTreeSet<String> {
-    match github::contributors(repo, release) {
-        Ok(Some(logins)) => users
-            .iter()
-            .filter(|u| logins.contains(&u.to_lowercase()))
-            .cloned()
-            .collect(),
+fn credited_users(
+    repo: &str,
+    release: &github::Release,
+    users: &[String],
+) -> Result<BTreeSet<String>, String> {
+    let Some(logins) = github::contributors(repo, release)? else {
         // First release: anyone with a commit in it or a review merged before it.
-        Ok(None) => users
-            .iter()
-            .filter(|u| {
-                github::has_commits(repo, &release.tag, u)
-                    .and_then(|found| {
-                        Ok(found || github::reviewed_before(repo, u, &release.published)?)
-                    })
-                    .unwrap_or_else(|e| {
-                        eprintln!("warning: {e}");
-                        false
-                    })
-            })
-            .cloned()
-            .collect(),
-        Err(e) => {
-            eprintln!("warning: {e}");
-            BTreeSet::new()
+        let mut credited = BTreeSet::new();
+        for user in users {
+            if github::has_commits(repo, &release.tag, user)?
+                || github::reviewed_before(repo, user, &release.published)?
+            {
+                credited.insert(user.clone());
+            }
         }
-    }
+        return Ok(credited);
+    };
+    Ok(users
+        .iter()
+        .filter(|u| logins.contains(&u.to_lowercase()))
+        .cloned()
+        .collect())
 }
 
 /// First project whose patterns match, else the repo owner.
@@ -341,6 +343,7 @@ fn table_md(out: &mut String, headers: &[&str], rows: &[(Vec<String>, Counts)]) 
 fn render(
     table: &Table,
     releases: &[ReleaseRow],
+    unchecked: usize,
     users: &[String],
     from: NaiveDate,
     to: NaiveDate,
@@ -348,6 +351,13 @@ fn render(
     let mut out = format!("# GitHub activity, {from} to {to}\n\n");
     let logins: Vec<String> = users.iter().map(|u| format!("@{u}")).collect();
     writeln!(out, "Users: {}\n", logins.join(", ")).unwrap();
+    if unchecked > 0 {
+        writeln!(
+            out,
+            "**Incomplete:** {unchecked} repositories or releases could not be checked for releases, see the warnings.\n"
+        )
+        .unwrap();
+    }
     let rows = totals_by(table, releases, Key::clone);
     if rows.is_empty() {
         out.push_str("No activity found.\n");
@@ -467,7 +477,7 @@ mod tests {
             release,
             users: ["u".to_string()].into(),
         };
-        let md = render(&table, &[row], &["u".into()], day, day);
+        let md = render(&table, &[row], 0, &["u".into()], day, day);
         assert!(md.find("| B | 5").unwrap() < md.find("| A | 1").unwrap());
         assert!(md.contains("| **Total** | 6 | 1 | 1 | 0 | 0 | 2 | 1 |"));
         assert!(md.contains("| B | o/b | [1.0.0](https://x/1.0.0) | 2026-10-01 | @u |"));
@@ -489,7 +499,15 @@ mod tests {
             users: ["u".to_string(), "v".to_string()].into(),
         };
         let day = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
-        let md = render(&Table::new(), &[row], &["u".into(), "v".into()], day, day);
+        let md = render(
+            &Table::new(),
+            &[row],
+            2,
+            &["u".into(), "v".into()],
+            day,
+            day,
+        );
+        assert!(md.contains("**Incomplete:** 2 repositories or releases"));
         assert!(md.contains("| A | 0 | 0 | 0 | 0 | 0 | 0 | 1 |"));
         assert!(md.contains("| @u | 0 | 0 | 0 | 0 | 0 | 0 | 1 |"));
         assert!(md.contains("| **Total** | 0 | 0 | 0 | 0 | 0 | 0 | 1 |"));

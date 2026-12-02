@@ -298,34 +298,25 @@ pub fn contributors(repo: &str, release: &Release) -> Result<Option<BTreeSet<Str
     }
     let mut diverged = None;
     for (base, since) in &release.older {
-        let path = format!("repos/{repo}/compare/{base}...{}", release.tag);
-        let status = match rest(&path, ".status", false) {
-            Ok(status) => status,
+        let (status, commits) = match compare(repo, base, &release.tag) {
+            Ok(found) => found,
             // Unrelated histories.
             Err(e) if e.contains("HTTP 404") => continue,
             Err(e) => return Err(e),
         };
-        match status.trim() {
-            "ahead" | "identical" => {
-                return logins_since(repo, base, since, &release.tag).map(Some);
-            }
-            "diverged" => _ = diverged.get_or_insert((base, since)),
+        match status.as_str() {
+            "ahead" | "identical" => return logins_since(repo, commits, since).map(Some),
+            "diverged" => _ = diverged.get_or_insert((commits, since)),
             _ => {}
         }
     }
-    let (base, since) = diverged
+    let (commits, since) = diverged
         .ok_or_else(|| format!("{repo} {}: no older release shares history", release.tag))?;
-    logins_since(repo, base, since, &release.tag).map(Some)
+    logins_since(repo, commits, since).map(Some)
 }
 
-/// Logins credited for the commits from `base`, published at `since`, to `tag`.
-fn logins_since(
-    repo: &str,
-    base: &str,
-    since: &str,
-    tag: &str,
-) -> Result<BTreeSet<String>, String> {
-    let commits = compare(repo, base, tag)?;
+/// Logins credited for `commits`, made since an older release published at `since`.
+fn logins_since(repo: &str, commits: Vec<Commit>, since: &str) -> Result<BTreeSet<String>, String> {
     let mut logins: BTreeSet<String> = commits
         .iter()
         .map(|(_, login)| login.to_lowercase())
@@ -402,25 +393,43 @@ fn credit(objects: &[Value], since: &str, logins: &mut BTreeSet<String>) -> Vec<
     inner
 }
 
-fn compare(repo: &str, previous: &str, tag: &str) -> Result<Vec<Commit>, String> {
-    let out = rest(
-        &format!("repos/{repo}/compare/{previous}...{tag}?per_page=100"),
-        r#".commits[] | .sha + " " + (.author.login // "")"#,
-        true,
-    )?;
-    Ok(out
-        .lines()
-        .map(|line| {
-            let (sha, login) = line.split_once(' ').unwrap_or((line, ""));
-            (sha.to_string(), login.to_string())
-        })
-        .collect())
+/// The compare status of `tag` against `base`, and the commits of `tag` missing from `base`.
+fn compare(repo: &str, base: &str, tag: &str) -> Result<(String, Vec<Commit>), String> {
+    let path = format!("repos/{repo}/compare/{base}...{tag}?per_page=100");
+    let jq = r#".status, (.commits[] | .sha + " " + (.author.login // ""))"#;
+    let args = [path.as_str(), "--paginate", "--jq", jq].map(String::from);
+    let out = gh_api(&args).map_err(|e| format!("{path}: {e}"))?;
+    let out = String::from_utf8_lossy(&out);
+    let mut lines = out.lines();
+    let status = lines.next().unwrap_or_default().to_string();
+    // Every page repeats the status, the only line without a space.
+    let commits = lines
+        .filter_map(|line| line.split_once(' '))
+        .map(|(sha, login)| (sha.to_string(), login.to_string()))
+        .collect();
+    Ok((status, commits))
 }
 
 /// Whether `user` authored any commit reachable from `tag`.
 pub fn has_commits(repo: &str, tag: &str, user: &str) -> Result<bool, String> {
-    let path = format!("repos/{repo}/commits?sha={tag}&author={user}&per_page=1");
-    Ok(!rest(&path, ".[].sha", false)?.trim().is_empty())
+    let path = format!("repos/{repo}/commits");
+    // Fields, not a hand-built query string, so gh encodes tags such as `1.0.0+build`.
+    let args = [
+        "-X",
+        "GET",
+        &path,
+        "-f",
+        &format!("sha={tag}"),
+        "-f",
+        &format!("author={user}"),
+        "-f",
+        "per_page=1",
+        "--jq",
+        ".[].sha",
+    ]
+    .map(String::from);
+    let out = gh_api(&args).map_err(|e| format!("{path} {tag}: {e}"))?;
+    Ok(!out.trim_ascii().is_empty())
 }
 
 /// Whether `user` reviewed a PR of `repo` merged up to the day of `published`.
@@ -434,15 +443,6 @@ pub fn reviewed_before(repo: &str, user: &str, published: &str) -> Result<bool, 
         &[("q", &query)],
     )?;
     Ok(data["search"]["issueCount"].as_u64().unwrap_or(0) > 0)
-}
-
-fn rest(path: &str, jq: &str, paginate: bool) -> Result<String, String> {
-    let mut args = vec![path.to_string(), "--jq".into(), jq.to_string()];
-    if paginate {
-        args.push("--paginate".into());
-    }
-    let out = gh_api(&args).map_err(|e| format!("{path}: {e}"))?;
-    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 const COMMENTS_QUERY: &str = r#"
@@ -515,6 +515,31 @@ fn nodes(connection: &Value) -> impl Iterator<Item = &Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_period_keeps_published_releases_with_older_ones() {
+        let nodes = serde_json::json!([
+            { "tagName": "0.9", "url": "u0.9", "publishedAt": "2026-09-30T23:59:59Z", "isDraft": false },
+            { "tagName": "1.1", "url": "u1.1", "publishedAt": "2026-10-31T10:00:00Z", "isDraft": false },
+            { "tagName": "draft", "url": "ud", "publishedAt": null, "isDraft": true },
+            { "tagName": "1.2", "url": "u1.2", "publishedAt": "2026-11-01T00:00:00Z", "isDraft": false },
+            { "tagName": "1.0", "url": "u1.0", "publishedAt": "2026-10-01T00:00:00Z", "isDraft": false }
+        ]);
+        let day = |d| NaiveDate::from_ymd_opt(2026, 10, d).unwrap();
+        let releases = in_period(&nodes, day(1), day(31));
+        let tags: Vec<_> = releases.iter().map(|r| r.tag.as_str()).collect();
+        assert_eq!(tags, ["1.1", "1.0"]);
+        let older: Vec<_> = releases[0]
+            .older
+            .iter()
+            .map(|(tag, _)| tag.as_str())
+            .collect();
+        assert_eq!(older, ["1.0", "0.9"]);
+        assert_eq!(
+            releases[1].older,
+            [("0.9".into(), "2026-09-30T23:59:59Z".into())]
+        );
+    }
 
     #[test]
     fn credit_skips_older_prs_and_commits() {

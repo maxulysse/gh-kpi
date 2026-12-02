@@ -27,6 +27,10 @@ See [`gh-kpi.example.toml`](gh-kpi.example.toml): `users`, `include`, `exclude` 
 - Commits, PRs opened, reviews, issues: the user's contribution graph (`contributionsCollection`), as on their profile. Commits count on default branches of non-fork repos only.
 - PRs merged: search `is:pr is:merged author:<user> merged:<from>..<to>`, so it includes PRs opened before the period.
 - Comments: issue and PR conversation comments (`issueComments`). Review comments are part of reviews.
-- Releases: published in the period, in repos with activity in the period or the year before. A user is credited when they authored a commit in the release, or authored or reviewed one of its PRs. The release is compared with the newest older release it descends from (skipping other release lines), or else the newest one it shares history with. The commits of the PRs in that range count too, so a squash-merged `dev -> main` release PR still credits the PRs merged into `dev`. A repo's first release credits every review of a PR merged before it, even into branches it does not contain. Project totals count each release once.
+- Releases: published in the period, in repos with activity in the period or the year before. A user is credited when they authored a commit in the release, or authored or reviewed one of its PRs. The release is compared with the newest older release it descends from (skipping other release lines), or else the newest one it shares history with. The commits of the PRs in that range count too, so a squash-merged `dev -> main` release PR still credits the PRs merged into `dev`. A repo's first release credits every review of a PR merged before it, even into branches it does not contain. Project totals count each release once. Releases that cannot be checked are counted in an **Incomplete** line at the top of the report.
 
 Days are UTC. Private repositories count only when the `gh` token can see them.
+
+## License
+
+MIT, see [`LICENSE`](LICENSE).
