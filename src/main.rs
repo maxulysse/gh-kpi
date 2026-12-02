@@ -436,7 +436,7 @@ fn render(
                     r.project.clone(),
                     r.repo.clone(),
                     format!("[{}]({})", r.release.tag, r.release.url),
-                    r.release.published.get(..10).unwrap_or_default().into(),
+                    github::day(&r.release.published).into(),
                     users.join(", "),
                 ]
             })
@@ -532,6 +532,21 @@ mod tests {
         assert_eq!(wrapped.replace('\n', " "), text);
     }
 
+    /// Release 1.0.0 of `repo`, published 2026-10-01, credited to `users`.
+    fn release_row(project: &str, repo: &str, users: &[&str]) -> ReleaseRow {
+        ReleaseRow {
+            project: project.into(),
+            repo: repo.into(),
+            release: github::Release {
+                tag: "1.0.0".into(),
+                url: "https://x/1.0.0".into(),
+                published: "2026-10-01T10:00:00Z".into(),
+                older: Vec::new(),
+            },
+            users: users.iter().map(|u| u.to_string()).collect(),
+        }
+    }
+
     #[test]
     fn render_sorts_and_totals() {
         let mut table = Table::new();
@@ -544,18 +559,7 @@ mod tests {
             [5, 1, 1, 0, 0, 2, 0],
         );
         let day = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
-        let release = github::Release {
-            tag: "1.0.0".into(),
-            url: "https://x/1.0.0".into(),
-            published: "2026-10-01T10:00:00Z".into(),
-            older: Vec::new(),
-        };
-        let row = ReleaseRow {
-            project: "B".into(),
-            repo: "o/b".into(),
-            release,
-            users: ["u".to_string()].into(),
-        };
+        let row = release_row("B", "o/b", &["u"]);
         let md = squash(&render(&table, &[row], 0, &["u".into()], day, day));
         assert!(md.find("| B | 5").unwrap() < md.find("| A | 1").unwrap());
         assert!(md.contains("| **Total** | 6 | 1 | 1 | 0 | 0 | 2 | 1 |"));
@@ -565,18 +569,7 @@ mod tests {
 
     #[test]
     fn totals_count_shared_releases_once() {
-        let release = github::Release {
-            tag: "1.0.0".into(),
-            url: "https://x/1.0.0".into(),
-            published: "2026-10-01T10:00:00Z".into(),
-            older: Vec::new(),
-        };
-        let row = ReleaseRow {
-            project: "A".into(),
-            repo: "o/a".into(),
-            release,
-            users: ["u".to_string(), "v".to_string()].into(),
-        };
+        let row = release_row("A", "o/a", &["u", "v"]);
         let day = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
         let md = squash(&render(
             &Table::new(),

@@ -79,10 +79,10 @@ fn aliased(params: &str, fields: &[String], vars: &[(&str, &str)]) -> Result<Vec
 
 pub fn viewer_login() -> Result<String, String> {
     let data = graphql("query { viewer { login } }", &[])?;
-    Ok(data["viewer"]["login"]
+    data["viewer"]["login"]
         .as_str()
-        .unwrap_or_default()
-        .to_string())
+        .map(str::to_string)
+        .ok_or_else(|| "gh returned no viewer login".to_string())
 }
 
 /// All activity of `login` between `from` and `to`, both inclusive (UTC days).
@@ -253,10 +253,7 @@ fn in_period(nodes: &Value, from: NaiveDate, to: NaiveDate) -> Vec<Release> {
     published
         .iter()
         .enumerate()
-        .filter(|(_, (date, ..))| {
-            date.get(..10)
-                .is_some_and(|day| (from.as_str()..=to.as_str()).contains(&day))
-        })
+        .filter(|(_, (date, ..))| (from.as_str()..=to.as_str()).contains(&day(date)))
         .map(|(i, (date, tag, url))| Release {
             tag: tag.clone(),
             url: url.clone(),
@@ -441,7 +438,7 @@ pub fn has_commits(repo: &str, tag: &str, user: &str) -> Result<bool, String> {
 pub fn reviewed_before(repo: &str, user: &str, published: &str) -> Result<bool, String> {
     let query = format!(
         "repo:{repo} is:pr is:merged reviewed-by:{user} merged:<={}",
-        published.get(..10).unwrap_or_default()
+        day(published)
     );
     let data = graphql(
         "query($q: String!) { search(query: $q, type: ISSUE, first: 1) { issueCount } }",
@@ -486,7 +483,7 @@ fn comments(login: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Event>, S
 /// The comments of one page created between `from` and `to`, and whether older pages can hold more.
 fn comment_page(connection: &Value, from: &str, to: &str) -> (Vec<Event>, bool) {
     let events = nodes(connection)
-        .filter(|node| (from..=to).contains(&day(&node["createdAt"])))
+        .filter(|node| (from..=to).contains(&day(node["createdAt"].as_str().unwrap_or_default())))
         .map(|node| Event {
             repo: repo_name(node),
             metric: COMMENTS,
@@ -496,7 +493,7 @@ fn comment_page(connection: &Value, from: &str, to: &str) -> (Vec<Event>, bool) 
     // createdAt <= updatedAt, so once updates predate the period, so do creations.
     let more = nodes(connection)
         .last()
-        .is_some_and(|n| day(&n["updatedAt"]) >= from);
+        .is_some_and(|n| day(n["updatedAt"].as_str().unwrap_or_default()) >= from);
     (events, more)
 }
 
@@ -508,12 +505,9 @@ fn next_cursor(connection: &Value) -> Option<String> {
         .and(page["endCursor"].as_str().map(str::to_string))
 }
 
-/// The `YYYY-MM-DD` part of a GraphQL timestamp.
-fn day(timestamp: &Value) -> &str {
-    timestamp
-        .as_str()
-        .and_then(|t| t.get(..10))
-        .unwrap_or_default()
+/// The `YYYY-MM-DD` part of a timestamp.
+pub fn day(timestamp: &str) -> &str {
+    timestamp.get(..10).unwrap_or_default()
 }
 
 fn nodes(connection: &Value) -> impl Iterator<Item = &Value> {
